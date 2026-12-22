@@ -3,7 +3,7 @@ import compression from "compression";
 import path from "path";
 import fs from "fs";
 import os from "os";
-import { Settings, DailyEntry, SharedDiesel, TaxInvoice, UnifiedUser, Purchase, Employee, EmployeeAdvance, EmployeeAttendance, EmployeeDeductionConfig, EmployeeViolation, BakeryEntry, DrinksEntry, TaxCashEntry, InstallmentInvoice, VegGrocRecord, VegGrocItem, SecondAccountantGrocItem } from "./src/types";
+import { Settings, DailyEntry, SharedDiesel, TaxInvoice, UnifiedUser, Purchase, Employee, EmployeeAdvance, EmployeeAttendance, EmployeeDeductionConfig, EmployeeViolation, BakeryEntry, DrinksEntry, TaxCashEntry, InstallmentInvoice, VegGrocRecord, VegGrocItem, SecondAccountantGrocItem, SkewerAuditEntry } from "./src/types";
 import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
 import "dotenv/config";
 
@@ -5749,6 +5749,122 @@ async function startServer() {
       res.send(JSON.stringify(payload, null, 2));
     } catch (e: any) {
       res.status(500).json({ error: "Failed exporting backup" });
+    }
+  });
+
+  // --- SKEWER & BREAD RECONCILIATION AUDIT API ENDPOINTS ---
+  const SKEWER_AUDITS_BACKUP_FILE = "skewer_audits_backup.json";
+  const skewerAuditsCache = new Map<string, SkewerAuditEntry>();
+  let skewerAuditsLoaded = false;
+
+  const ensureSkewerAuditsLoaded = (): void => {
+    if (skewerAuditsLoaded) return;
+    const saved = readBackupJson<SkewerAuditEntry[]>(SKEWER_AUDITS_BACKUP_FILE, []);
+    skewerAuditsCache.clear();
+    if (Array.isArray(saved)) {
+      saved.forEach((item) => {
+        if (item && item.id) {
+          skewerAuditsCache.set(item.id, item);
+        }
+      });
+    }
+    skewerAuditsLoaded = true;
+  };
+
+  const persistSkewerAudits = (): void => {
+    writeBackupJson(SKEWER_AUDITS_BACKUP_FILE, Array.from(skewerAuditsCache.values()));
+  };
+
+  const sanitizeSkewerAudit = (raw: any): SkewerAuditEntry | null => {
+    if (!raw || typeof raw !== "object") return null;
+    const date = typeof raw.date === "string" ? raw.date.trim() : "";
+    const branch = raw.branch === "القادسية" || raw.branch === "المروج" ? raw.branch : null;
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !branch) return null;
+
+    const toNonNegNumber = (val: any): number => {
+      const n = Number(val);
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    };
+
+    const toOptionalNonNegNumber = (val: any): number | "" => {
+      if (val === "" || val === null || val === undefined) return "";
+      const n = Number(val);
+      return Number.isFinite(n) && n >= 0 ? n : "";
+    };
+
+    return {
+      id: `${branch}-${date}`,
+      date,
+      branch,
+      skewerSize: toOptionalNonNegNumber(raw.skewerSize),
+      expectedAmount: toOptionalNonNegNumber(raw.expectedAmount),
+      turkishLarge: toNonNegNumber(raw.turkishLarge),
+      turkishSmall: toNonNegNumber(raw.turkishSmall),
+      samouli: toNonNegNumber(raw.samouli),
+      italian: toNonNegNumber(raw.italian),
+      notes: typeof raw.notes === "string" ? raw.notes.slice(0, 500) : "",
+      updatedAt: new Date().toISOString(),
+    };
+  };
+
+  app.get("/api/skewer-audits", (req, res) => {
+    try {
+      ensureSkewerAuditsLoaded();
+      const from = typeof req.query.from === "string" ? req.query.from.trim() : "";
+      const to = typeof req.query.to === "string" ? req.query.to.trim() : "";
+      const branch = typeof req.query.branch === "string" ? req.query.branch.trim() : "";
+
+      let list = Array.from(skewerAuditsCache.values());
+      if (from) list = list.filter((e) => e.date >= from);
+      if (to) list = list.filter((e) => e.date <= to);
+      if (branch && branch !== "الكل") list = list.filter((e) => e.branch === branch);
+
+      list.sort((a, b) => b.date.localeCompare(a.date) || a.branch.localeCompare(b.branch));
+      res.json(list);
+    } catch (err: any) {
+      console.error("Error loading skewer audits:", err);
+      res.status(500).json({ error: "فشل تحميل سجلات مطابقة السيخ والخبز" });
+    }
+  });
+
+  app.post("/api/skewer-audits", (req, res) => {
+    try {
+      ensureSkewerAuditsLoaded();
+      const payload = req.body;
+      const rawItems = Array.isArray(payload?.entries) ? payload.entries : [payload];
+      const saved: SkewerAuditEntry[] = [];
+
+      for (const raw of rawItems) {
+        const clean = sanitizeSkewerAudit(raw);
+        if (!clean) continue;
+        skewerAuditsCache.set(clean.id, clean);
+        saved.push(clean);
+      }
+
+      if (saved.length === 0) {
+        return res.status(400).json({ error: "يرجى إرسال بيانات صالحة تحتوي على التاريخ والفرع" });
+      }
+
+      persistSkewerAudits();
+      res.json({ success: true, count: saved.length, entries: saved });
+    } catch (err: any) {
+      console.error("Error saving skewer audits:", err);
+      res.status(500).json({ error: "فشل حفظ سجلات مطابقة السيخ والخبز" });
+    }
+  });
+
+  app.delete("/api/skewer-audits/:id", (req, res) => {
+    try {
+      ensureSkewerAuditsLoaded();
+      const id = decodeURIComponent(req.params.id);
+      const deleted = skewerAuditsCache.delete(id);
+      if (deleted) {
+        persistSkewerAudits();
+      }
+      res.json({ success: true, deleted });
+    } catch (err: any) {
+      console.error("Error deleting skewer audit:", err);
+      res.status(500).json({ error: "فشل حذف السجل" });
     }
   });
 
