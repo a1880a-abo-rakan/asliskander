@@ -377,3 +377,18 @@ export interface VegGrocRecord {
   combinedTotalGroc?: number;
   combinedGrandTotal?: number;
 }
+
+export interface SkewerAuditEntry {
+  id: string; // `${branch}-${date}`
+  date: string; // YYYY-MM-DD
+  branch: 'القادسية' | 'المروج';
+  skewerSize: number | '';
+  expectedAmount: number | '';
+  turkishLarge: number; // 10 SAR each
+  turkishSmall: number; // 5 SAR each
+  samouli: number; // 10 SAR each
+  italian: number; // 18 SAR each
+  notes?: string;
+  updatedAt?: string;
+}
+
