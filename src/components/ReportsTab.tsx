@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { DailyEntry, TaxInvoice } from "../types";
 import { BarChart3, Calendar, FileText, Download, Building2, TrendingDown, HelpCircle, CheckCircle, ArrowDownRight, ArrowUpRight } from "lucide-react";
 import { AslIskanderLogoSymbol } from "./AslIskanderLogo";
+import SkewerBreadAuditPanel from "./SkewerBreadAuditPanel";
 
 interface ReportsTabProps {
   onShowToast: (msg: string) => void;
@@ -49,8 +50,16 @@ export default function ReportsTab({ onShowToast, userRole }: ReportsTabProps) {
   const [taxData, setTaxData] = useState<TaxInvoice[]>([]);
   const [settings, setSettings] = useState<any>(null);
   const [activeSubTab, setActiveSubTab] = useState<"overview" | "ledger" | "installments" | "notes">("overview");
+  const [ledgerViewMode, setLedgerViewMode] = useState<"standard" | "skewer_audit">(() => {
+    const saved = sessionStorage.getItem("app_reports_ledger_view");
+    return saved === "skewer_audit" ? "skewer_audit" : "standard";
+  });
   const [ledgerSearch, setLedgerSearch] = useState("");
   const [inspectedDay, setInspectedDay] = useState<DailyEntry | null>(null);
+
+  useEffect(() => {
+    sessionStorage.setItem("app_reports_ledger_view", ledgerViewMode);
+  }, [ledgerViewMode]);
 
   const loadReport = async () => {
     const fromDate = reportMode === "day" ? singleDate : from;
@@ -1610,84 +1619,123 @@ export default function ReportsTab({ onShowToast, userRole }: ReportsTabProps) {
 
           {/* TAB 2: DETAILED DAILY LEDGER */}
           {activeSubTab === "ledger" && (
-            <div className="bg-white rounded-xl border border-slate-100 p-6 space-y-4">
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-100 pb-3">
-                <div className="space-y-1">
-                  <h3 className="text-sm font-bold text-slate-850 flex items-center gap-1.5">
-                    <Calendar className="w-4 h-4 text-indigo-700" /> دفتر المحاسبة اليومي وحركات الصناديق المتفرقة
-                  </h3>
-                  <p className="text-[10px] text-slate-500 font-medium">ابدأ البحث وتصفية الأيام، وانقر على "تفاصيل السند" لعرض تفاصيل وحركة كل يوم بشكل منفرد</p>
-                </div>
-                <div className="relative w-full md:w-64">
-                  <input
-                    type="text"
-                    placeholder="ابحث بالتاريخ، الفرع، أو الملاحظة..."
-                    value={ledgerSearch}
-                    onChange={(e) => setLedgerSearch(e.target.value)}
-                    className="w-full text-right px-3 py-1.5 pl-8 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-600"
-                  />
-                  <span className="absolute left-2.5 top-2 text-slate-400">🔍</span>
-                </div>
+            <div className="bg-white rounded-xl border border-slate-100 p-6 space-y-5">
+              {/* Independent Option Switcher inside Daily Ledger */}
+              <div className="flex flex-wrap items-center gap-2 bg-slate-100/80 p-1.5 rounded-xl border border-slate-200 w-fit">
+                <button
+                  type="button"
+                  onClick={() => setLedgerViewMode("standard")}
+                  className={`px-4 py-2 text-xs font-extrabold rounded-lg transition-all cursor-pointer ${
+                    ledgerViewMode === "standard"
+                      ? "bg-white text-slate-900 shadow-xs border border-slate-200"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  📅 سجل الدفتر اليومي الصندوقي
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLedgerViewMode("skewer_audit")}
+                  className={`px-4 py-2 text-xs font-extrabold rounded-lg transition-all cursor-pointer ${
+                    ledgerViewMode === "skewer_audit"
+                      ? "bg-amber-600 text-white shadow-xs"
+                      : "text-slate-600 hover:text-amber-800"
+                  }`}
+                >
+                  ⚖️ مطابقة السيخ والخبز المتبقي (العجز والفائض)
+                </button>
               </div>
 
-              <div className="overflow-x-auto rounded-xl border border-slate-200 shadow-xs">
-                <table className="w-full text-sm text-right border-collapse">
-                  <thead>
-                    <tr className="bg-slate-900 text-slate-100 font-extrabold whitespace-nowrap">
-                      <th className="p-3 border border-slate-800">التاريخ</th>
-                      <th className="p-3 border border-slate-800">الفرع</th>
-                      <th className="p-3 border border-slate-800 text-left">مبيعات الإجمالي</th>
-                      <th className="p-3 border border-slate-800 text-left">التحصيل كاش (صافي)</th>
-                      <th className="p-3 border border-slate-800 text-left">تحصيل شبكة (صافي)</th>
-                      <th className="p-3 border border-slate-800 text-left">التدفقات الخارجة والمستودع</th>
-                      <th className="p-3 border border-slate-800 text-left">صافي الدخل المتبقي</th>
-                      <th className="p-3 border border-slate-800 text-center">إجراءات</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {filteredDays.length === 0 ? (
-                      <tr>
-                        <td colSpan={8} className="p-8 text-center text-slate-400 font-bold border border-slate-200">
-                          لا توجد نتائج تطابق بحثك الحالي في سجلات الدفتر اليومي.
-                        </td>
-                      </tr>
-                    ) : (
-                      filteredDays.map((d: any) => {
-                        const dayExp = calcTotalDayExp(d);
-                        return (
-                          <tr key={d.id} className="hover:bg-indigo-50/30 font-semibold transition-colors">
-                            <td className="p-3 border border-slate-200 font-extrabold font-mono text-slate-900">{d.date}</td>
-                            <td className="p-3 border border-slate-200">
-                              <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                                d.branch === 'القادسية' ? 'bg-indigo-50 text-indigo-700 border border-indigo-200' : 'bg-amber-50 text-amber-700 border border-amber-200'
-                              }`}>{d.branch}</span>
-                            </td>
-                            <td className="p-3 border border-slate-200 text-left text-green-700 font-extrabold font-mono">{(d.total_sales || 0).toFixed(2)} ر</td>
-                            <td className="p-3 border border-slate-200 text-left text-slate-700 font-mono">
-                              {(d.cash_net || 0).toFixed(2)} ر
-                              <span className="block text-[9px] text-slate-400 font-normal">درج: {(d.cash_box || 0).toFixed(2)} ر</span>
-                            </td>
-                            <td className="p-3 border border-slate-200 text-left text-slate-700 font-mono">{(d.pos_net || 0).toFixed(2)} ر</td>
-                            <td className="p-3 border border-slate-200 text-left text-red-600 font-mono font-bold">{dayExp.toFixed(2)} ر</td>
-                            <td className={`p-3 border border-slate-200 text-left font-mono font-black ${d.net_day >= 0 ? "text-indigo-800 bg-indigo-50/10" : "text-amber-800 bg-amber-50/10"}`}>
-                              {(d.net_day || 0).toFixed(2)} ر
-                            </td>
-                            <td className="p-3 border border-slate-200 text-center">
-                              <button
-                                type="button"
-                                onClick={() => setInspectedDay(d)}
-                                className="px-2.5 py-1 text-[11px] font-extrabold bg-indigo-55 text-indigo-100 hover:bg-indigo-65 rounded-lg cursor-pointer transition-colors"
-                              >
-                                🔎 تفاصيل السند
-                              </button>
+              {ledgerViewMode === "skewer_audit" ? (
+                <SkewerBreadAuditPanel
+                  initialMode={reportMode}
+                  initialSingleDate={singleDate}
+                  initialFrom={from}
+                  initialTo={to}
+                  initialBranch={branch}
+                  onShowToast={onShowToast}
+                />
+              ) : (
+                <>
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-100 pb-3">
+                    <div className="space-y-1">
+                      <h3 className="text-sm font-bold text-slate-850 flex items-center gap-1.5">
+                        <Calendar className="w-4 h-4 text-indigo-700" /> دفتر المحاسبة اليومي وحركات الصناديق المتفرقة
+                      </h3>
+                      <p className="text-[10px] text-slate-500 font-medium">ابدأ البحث وتصفية الأيام، وانقر على "تفاصيل السند" لعرض تفاصيل وحركة كل يوم بشكل منفرد</p>
+                    </div>
+                    <div className="relative w-full md:w-64">
+                      <input
+                        type="text"
+                        placeholder="ابحث بالتاريخ، الفرع، أو الملاحظة..."
+                        value={ledgerSearch}
+                        onChange={(e) => setLedgerSearch(e.target.value)}
+                        className="w-full text-right px-3 py-1.5 pl-8 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-600"
+                      />
+                      <span className="absolute left-2.5 top-2 text-slate-400">🔍</span>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto rounded-xl border border-slate-200 shadow-xs">
+                    <table className="w-full text-sm text-right border-collapse">
+                      <thead>
+                        <tr className="bg-slate-900 text-slate-100 font-extrabold whitespace-nowrap">
+                          <th className="p-3 border border-slate-800">التاريخ</th>
+                          <th className="p-3 border border-slate-800">الفرع</th>
+                          <th className="p-3 border border-slate-800 text-left">مبيعات الإجمالي</th>
+                          <th className="p-3 border border-slate-800 text-left">التحصيل كاش (صافي)</th>
+                          <th className="p-3 border border-slate-800 text-left">تحصيل شبكة (صافي)</th>
+                          <th className="p-3 border border-slate-800 text-left">التدفقات الخارجة والمستودع</th>
+                          <th className="p-3 border border-slate-800 text-left">صافي الدخل المتبقي</th>
+                          <th className="p-3 border border-slate-800 text-center">إجراءات</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {filteredDays.length === 0 ? (
+                          <tr>
+                            <td colSpan={8} className="p-8 text-center text-slate-400 font-bold border border-slate-200">
+                              لا توجد نتائج تطابق بحثك الحالي في سجلات الدفتر اليومي.
                             </td>
                           </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                        ) : (
+                          filteredDays.map((d: any) => {
+                            const dayExp = calcTotalDayExp(d);
+                            return (
+                              <tr key={d.id} className="hover:bg-indigo-50/30 font-semibold transition-colors">
+                                <td className="p-3 border border-slate-200 font-extrabold font-mono text-slate-900">{d.date}</td>
+                                <td className="p-3 border border-slate-200">
+                                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                    d.branch === 'القادسية' ? 'bg-indigo-50 text-indigo-700 border border-indigo-200' : 'bg-amber-50 text-amber-700 border border-amber-200'
+                                  }`}>{d.branch}</span>
+                                </td>
+                                <td className="p-3 border border-slate-200 text-left text-green-700 font-extrabold font-mono">{(d.total_sales || 0).toFixed(2)} ر</td>
+                                <td className="p-3 border border-slate-200 text-left text-slate-700 font-mono">
+                                  {(d.cash_net || 0).toFixed(2)} ر
+                                  <span className="block text-[9px] text-slate-400 font-normal">درج: {(d.cash_box || 0).toFixed(2)} ر</span>
+                                </td>
+                                <td className="p-3 border border-slate-200 text-left text-slate-700 font-mono">{(d.pos_net || 0).toFixed(2)} ر</td>
+                                <td className="p-3 border border-slate-200 text-left text-red-600 font-mono font-bold">{dayExp.toFixed(2)} ر</td>
+                                <td className={`p-3 border border-slate-200 text-left font-mono font-black ${d.net_day >= 0 ? "text-indigo-800 bg-indigo-50/10" : "text-amber-800 bg-amber-50/10"}`}>
+                                  {(d.net_day || 0).toFixed(2)} ر
+                                </td>
+                                <td className="p-3 border border-slate-200 text-center">
+                                  <button
+                                    type="button"
+                                    onClick={() => setInspectedDay(d)}
+                                    className="px-2.5 py-1 text-[11px] font-extrabold bg-indigo-55 text-indigo-100 hover:bg-indigo-65 rounded-lg cursor-pointer transition-colors"
+                                  >
+                                    🔎 تفاصيل السند
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
