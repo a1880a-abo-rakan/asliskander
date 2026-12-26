@@ -271,11 +271,24 @@ function hasBackupJson(filename: string): boolean {
 
 // Global flag to track if Firestore free daily read quota has been exceeded
 let isFirestoreReadQuotaExceeded = false;
+let firestoreQuotaExceededAt = 0;
+const FIRESTORE_QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
+
+function isQuotaBlocked(): boolean {
+  if (!isFirestoreReadQuotaExceeded) return false;
+  if (Date.now() - firestoreQuotaExceededAt >= FIRESTORE_QUOTA_COOLDOWN_MS) {
+    isFirestoreReadQuotaExceeded = false;
+    firestoreQuotaExceededAt = 0;
+    return false;
+  }
+  return true;
+}
 
 function checkFirestoreError(err: any): void {
   const msg = String(err?.message || err || "");
   if (msg.includes("Quota limit exceeded") || msg.includes("Quota exceeded") || msg.includes("Free daily read units")) {
     isFirestoreReadQuotaExceeded = true;
+    firestoreQuotaExceededAt = Date.now();
   }
 }
 
@@ -544,31 +557,38 @@ async function deleteUser(userId: string): Promise<void> {
   }
 }
 
-// --- EMPLOYEE HELPERS (Local-first) ---
+// --- EMPLOYEE HELPERS (Local-first with resilient Firestore recovery) ---
 const employeesCache = new Map<string, Employee>();
 let employeesLoaded = false;
+const pendingEmployeeSync = new Set<string>();
+const pendingEmployeeDelete = new Set<string>();
 
 async function getEmployees(): Promise<Employee[]> {
-  if (employeesLoaded) {
+  if (employeesLoaded && employeesCache.size > 0) {
+    triggerEmployeeReconcileIfStale();
     return Array.from(employeesCache.values()).map(e => ({ ...e }));
   }
-  if (hasBackupJson("employees_backup.json")) {
+  if (!employeesLoaded && hasBackupJson("employees_backup.json")) {
     const local = readBackupJson<Employee[]>("employees_backup.json", []);
-    employeesCache.clear();
-    local.forEach(e => { if (e && e.id) employeesCache.set(e.id, e); });
-    employeesLoaded = true;
-    setTimeout(() => { reconcileAllEmployeeDataAndSettings().catch(() => {}); }, 10);
-    return Array.from(employeesCache.values()).map(e => ({ ...e }));
+    if (Array.isArray(local) && local.length > 0) {
+      employeesCache.clear();
+      local.forEach(e => { if (e && e.id) employeesCache.set(e.id, e); });
+      employeesLoaded = true;
+      triggerEmployeeReconcileIfStale();
+      return Array.from(employeesCache.values()).map(e => ({ ...e }));
+    }
   }
-  if (isFirestoreReadQuotaExceeded) {
-    employeesLoaded = true;
-    writeBackupJson("employees_backup.json", []);
+  if (employeesLoaded && employeesCache.size === 0 && isQuotaBlocked()) {
     return [];
+  }
+  if (isQuotaBlocked()) {
+    // Do NOT lock employeesLoaded = true or overwrite backup with []
+    return Array.from(employeesCache.values()).map(e => ({ ...e }));
   }
   try {
     const snap = await getDocs(collection(db, "employees"));
     const list: Employee[] = [];
-    employeesCache.clear();
+    const nextMap = new Map<string, Employee>();
     snap.forEach((d) => {
       if (d.id.startsWith("test_perm")) {
         deleteDoc(doc(db, "employees", d.id)).catch(() => {});
@@ -577,18 +597,28 @@ async function getEmployees(): Promise<Employee[]> {
       const data = d.data() as any;
       if (data && !data.test && (data.name || data.salary !== undefined)) {
         if (!data.id) data.id = d.id;
-        list.push(data as Employee);
-        employeesCache.set(data.id, data as Employee);
+        if (!pendingEmployeeDelete.has(data.id)) {
+          nextMap.set(data.id, data as Employee);
+        }
       }
+    });
+    // Preserve any local records awaiting cloud retry
+    pendingEmployeeSync.forEach((id) => {
+      const localItem = employeesCache.get(id);
+      if (localItem) nextMap.set(id, localItem);
+    });
+    employeesCache.clear();
+    nextMap.forEach((val, key) => {
+      employeesCache.set(key, val);
+      list.push(val);
     });
     writeBackupJson("employees_backup.json", list);
     employeesLoaded = true;
-    return list;
+    return list.map(e => ({ ...e }));
   } catch (err) {
     checkFirestoreError(err);
-    console.warn("Could not load employees from Firestore, preserving cached state:", err);
-    employeesLoaded = true;
-    writeBackupJson("employees_backup.json", Array.from(employeesCache.values()));
+    console.warn("Could not load employees from Firestore, preserving cached state (will retry later):", err);
+    // Do NOT lock employeesLoaded = true or overwrite backup with []
     return Array.from(employeesCache.values()).map(e => ({ ...e }));
   }
 }
@@ -596,50 +626,59 @@ async function getEmployees(): Promise<Employee[]> {
 async function saveEmployee(emp: Employee): Promise<void> {
   employeesCache.set(emp.id, emp);
   employeesLoaded = true;
+  pendingEmployeeDelete.delete(emp.id);
   writeBackupJson("employees_backup.json", Array.from(employeesCache.values()));
   try {
     await setDoc(doc(db, "employees", emp.id), cleanObject(emp));
+    pendingEmployeeSync.delete(emp.id);
   } catch (err) {
+    pendingEmployeeSync.add(emp.id);
     checkFirestoreError(err);
-    console.warn("Could not persist employee to Firestore (preserved in local cache):", err);
+    console.warn("Could not persist employee to Firestore (queued for retry & preserved in local cache):", err);
   }
 }
 
 async function deleteEmployee(id: string): Promise<void> {
   employeesCache.delete(id);
+  pendingEmployeeSync.delete(id);
   writeBackupJson("employees_backup.json", Array.from(employeesCache.values()));
   try {
     await deleteDoc(doc(db, "employees", id));
+    pendingEmployeeDelete.delete(id);
   } catch (err) {
+    pendingEmployeeDelete.add(id);
     checkFirestoreError(err);
-    console.warn("Could not delete employee from Firestore (removed in local cache):", err);
+    console.warn("Could not delete employee from Firestore (queued for retry & removed in local cache):", err);
   }
 }
 
 const employeeAdvancesCache = new Map<string, EmployeeAdvance>();
 let employeeAdvancesLoaded = false;
+const pendingAdvanceSync = new Set<string>();
+const pendingAdvanceDelete = new Set<string>();
 
 async function getEmployeeAdvances(): Promise<EmployeeAdvance[]> {
-  if (employeeAdvancesLoaded) {
+  if (employeeAdvancesLoaded && employeeAdvancesCache.size > 0) {
+    triggerEmployeeReconcileIfStale();
     return Array.from(employeeAdvancesCache.values()).map(a => ({ ...a }));
   }
-  if (hasBackupJson("employee_advances_backup.json")) {
+  if (!employeeAdvancesLoaded && hasBackupJson("employee_advances_backup.json")) {
     const local = readBackupJson<EmployeeAdvance[]>("employee_advances_backup.json", []);
-    employeeAdvancesCache.clear();
-    local.forEach(a => { if (a && a.id) employeeAdvancesCache.set(a.id, a); });
-    employeeAdvancesLoaded = true;
-    setTimeout(() => { reconcileAllEmployeeDataAndSettings().catch(() => {}); }, 10);
-    return Array.from(employeeAdvancesCache.values()).map(a => ({ ...a }));
+    if (Array.isArray(local) && local.length > 0) {
+      employeeAdvancesCache.clear();
+      local.forEach(a => { if (a && a.id) employeeAdvancesCache.set(a.id, a); });
+      employeeAdvancesLoaded = true;
+      triggerEmployeeReconcileIfStale();
+      return Array.from(employeeAdvancesCache.values()).map(a => ({ ...a }));
+    }
   }
-  if (isFirestoreReadQuotaExceeded) {
-    employeeAdvancesLoaded = true;
-    writeBackupJson("employee_advances_backup.json", []);
-    return [];
+  if (isQuotaBlocked()) {
+    return Array.from(employeeAdvancesCache.values()).map(a => ({ ...a }));
   }
   try {
     const snap = await getDocs(collection(db, "employee_advances"));
     const list: EmployeeAdvance[] = [];
-    employeeAdvancesCache.clear();
+    const nextMap = new Map<string, EmployeeAdvance>();
     snap.forEach((d) => {
       if (d.id.startsWith("test_perm")) {
         deleteDoc(doc(db, "employee_advances", d.id)).catch(() => {});
@@ -648,18 +687,26 @@ async function getEmployeeAdvances(): Promise<EmployeeAdvance[]> {
       const data = d.data() as any;
       if (data && !data.test && (data.employeeId || data.amount !== undefined)) {
         if (!data.id) data.id = d.id;
-        list.push(data as EmployeeAdvance);
-        employeeAdvancesCache.set(data.id, data as EmployeeAdvance);
+        if (!pendingAdvanceDelete.has(data.id)) {
+          nextMap.set(data.id, data as EmployeeAdvance);
+        }
       }
+    });
+    pendingAdvanceSync.forEach((id) => {
+      const localItem = employeeAdvancesCache.get(id);
+      if (localItem) nextMap.set(id, localItem);
+    });
+    employeeAdvancesCache.clear();
+    nextMap.forEach((val, key) => {
+      employeeAdvancesCache.set(key, val);
+      list.push(val);
     });
     writeBackupJson("employee_advances_backup.json", list);
     employeeAdvancesLoaded = true;
-    return list;
+    return list.map(a => ({ ...a }));
   } catch (err) {
     checkFirestoreError(err);
-    console.warn("Could not load advances from Firestore, preserving cached state:", err);
-    employeeAdvancesLoaded = true;
-    writeBackupJson("employee_advances_backup.json", Array.from(employeeAdvancesCache.values()));
+    console.warn("Could not load advances from Firestore, preserving cached state (will retry later):", err);
     return Array.from(employeeAdvancesCache.values()).map(a => ({ ...a }));
   }
 }
@@ -667,50 +714,59 @@ async function getEmployeeAdvances(): Promise<EmployeeAdvance[]> {
 async function saveEmployeeAdvance(adv: EmployeeAdvance): Promise<void> {
   employeeAdvancesCache.set(adv.id, adv);
   employeeAdvancesLoaded = true;
+  pendingAdvanceDelete.delete(adv.id);
   writeBackupJson("employee_advances_backup.json", Array.from(employeeAdvancesCache.values()));
   try {
     await setDoc(doc(db, "employee_advances", adv.id), cleanObject(adv));
+    pendingAdvanceSync.delete(adv.id);
   } catch (err) {
+    pendingAdvanceSync.add(adv.id);
     checkFirestoreError(err);
-    console.warn("Could not persist advance to Firestore (preserved in local cache):", err);
+    console.warn("Could not persist advance to Firestore (queued for retry & preserved in local cache):", err);
   }
 }
 
 async function deleteEmployeeAdvance(id: string): Promise<void> {
   employeeAdvancesCache.delete(id);
+  pendingAdvanceSync.delete(id);
   writeBackupJson("employee_advances_backup.json", Array.from(employeeAdvancesCache.values()));
   try {
     await deleteDoc(doc(db, "employee_advances", id));
+    pendingAdvanceDelete.delete(id);
   } catch (err) {
+    pendingAdvanceDelete.add(id);
     checkFirestoreError(err);
-    console.warn("Could not delete advance from Firestore (removed in local cache):", err);
+    console.warn("Could not delete advance from Firestore (queued for retry & removed in local cache):", err);
   }
 }
 
 const employeeViolationsCache = new Map<string, EmployeeViolation>();
 let employeeViolationsLoaded = false;
+const pendingViolationSync = new Set<string>();
+const pendingViolationDelete = new Set<string>();
 
 async function getEmployeeViolations(): Promise<EmployeeViolation[]> {
-  if (employeeViolationsLoaded) {
+  if (employeeViolationsLoaded && employeeViolationsCache.size > 0) {
+    triggerEmployeeReconcileIfStale();
     return Array.from(employeeViolationsCache.values()).map(v => ({ ...v }));
   }
-  if (hasBackupJson("employee_violations_backup.json")) {
+  if (!employeeViolationsLoaded && hasBackupJson("employee_violations_backup.json")) {
     const local = readBackupJson<EmployeeViolation[]>("employee_violations_backup.json", []);
-    employeeViolationsCache.clear();
-    local.forEach(v => { if (v && v.id) employeeViolationsCache.set(v.id, v); });
-    employeeViolationsLoaded = true;
-    setTimeout(() => { reconcileAllEmployeeDataAndSettings().catch(() => {}); }, 10);
-    return Array.from(employeeViolationsCache.values()).map(v => ({ ...v }));
+    if (Array.isArray(local) && local.length > 0) {
+      employeeViolationsCache.clear();
+      local.forEach(v => { if (v && v.id) employeeViolationsCache.set(v.id, v); });
+      employeeViolationsLoaded = true;
+      triggerEmployeeReconcileIfStale();
+      return Array.from(employeeViolationsCache.values()).map(v => ({ ...v }));
+    }
   }
-  if (isFirestoreReadQuotaExceeded) {
-    employeeViolationsLoaded = true;
-    writeBackupJson("employee_violations_backup.json", []);
-    return [];
+  if (isQuotaBlocked()) {
+    return Array.from(employeeViolationsCache.values()).map(v => ({ ...v }));
   }
   try {
     const snap = await getDocs(collection(db, "employee_violations"));
     const list: EmployeeViolation[] = [];
-    employeeViolationsCache.clear();
+    const nextMap = new Map<string, EmployeeViolation>();
     snap.forEach((d) => {
       if (d.id.startsWith("test_perm")) {
         deleteDoc(doc(db, "employee_violations", d.id)).catch(() => {});
@@ -719,18 +775,26 @@ async function getEmployeeViolations(): Promise<EmployeeViolation[]> {
       const data = d.data() as any;
       if (data && !data.test && (data.employeeId || data.employeeName || data.description)) {
         if (!data.id) data.id = d.id;
-        list.push(data as EmployeeViolation);
-        employeeViolationsCache.set(data.id, data as EmployeeViolation);
+        if (!pendingViolationDelete.has(data.id)) {
+          nextMap.set(data.id, data as EmployeeViolation);
+        }
       }
+    });
+    pendingViolationSync.forEach((id) => {
+      const localItem = employeeViolationsCache.get(id);
+      if (localItem) nextMap.set(id, localItem);
+    });
+    employeeViolationsCache.clear();
+    nextMap.forEach((val, key) => {
+      employeeViolationsCache.set(key, val);
+      list.push(val);
     });
     writeBackupJson("employee_violations_backup.json", list);
     employeeViolationsLoaded = true;
-    return list;
+    return list.map(v => ({ ...v }));
   } catch (err) {
     checkFirestoreError(err);
-    console.warn("Could not load violations from Firestore, preserving cached state:", err);
-    employeeViolationsLoaded = true;
-    writeBackupJson("employee_violations_backup.json", Array.from(employeeViolationsCache.values()));
+    console.warn("Could not load violations from Firestore, preserving cached state (will retry later):", err);
     return Array.from(employeeViolationsCache.values()).map(v => ({ ...v }));
   }
 }
@@ -738,50 +802,59 @@ async function getEmployeeViolations(): Promise<EmployeeViolation[]> {
 async function saveEmployeeViolation(v: EmployeeViolation): Promise<void> {
   employeeViolationsCache.set(v.id, v);
   employeeViolationsLoaded = true;
+  pendingViolationDelete.delete(v.id);
   writeBackupJson("employee_violations_backup.json", Array.from(employeeViolationsCache.values()));
   try {
     await setDoc(doc(db, "employee_violations", v.id), cleanObject(v));
+    pendingViolationSync.delete(v.id);
   } catch (err) {
+    pendingViolationSync.add(v.id);
     checkFirestoreError(err);
-    console.warn("Could not persist violation to Firestore (preserved in local cache):", err);
+    console.warn("Could not persist violation to Firestore (queued for retry & preserved in local cache):", err);
   }
 }
 
 async function deleteEmployeeViolation(id: string): Promise<void> {
   employeeViolationsCache.delete(id);
+  pendingViolationSync.delete(id);
   writeBackupJson("employee_violations_backup.json", Array.from(employeeViolationsCache.values()));
   try {
     await deleteDoc(doc(db, "employee_violations", id));
+    pendingViolationDelete.delete(id);
   } catch (err) {
+    pendingViolationDelete.add(id);
     checkFirestoreError(err);
-    console.warn("Could not delete violation from Firestore (removed in local cache):", err);
+    console.warn("Could not delete violation from Firestore (queued for retry & removed in local cache):", err);
   }
 }
 
 const employeeAttendanceCache = new Map<string, EmployeeAttendance>();
 let employeeAttendanceLoaded = false;
+const pendingAttendanceSync = new Set<string>();
+const pendingAttendanceDelete = new Set<string>();
 
 async function getEmployeeAttendance(): Promise<EmployeeAttendance[]> {
-  if (employeeAttendanceLoaded) {
+  if (employeeAttendanceLoaded && employeeAttendanceCache.size > 0) {
+    triggerEmployeeReconcileIfStale();
     return Array.from(employeeAttendanceCache.values()).map(a => ({ ...a }));
   }
-  if (hasBackupJson("employee_attendance_backup.json")) {
+  if (!employeeAttendanceLoaded && hasBackupJson("employee_attendance_backup.json")) {
     const local = readBackupJson<EmployeeAttendance[]>("employee_attendance_backup.json", []);
-    employeeAttendanceCache.clear();
-    local.forEach(a => { if (a && a.id) employeeAttendanceCache.set(a.id, a); });
-    employeeAttendanceLoaded = true;
-    setTimeout(() => { reconcileAllEmployeeDataAndSettings().catch(() => {}); }, 10);
-    return Array.from(employeeAttendanceCache.values()).map(a => ({ ...a }));
+    if (Array.isArray(local) && local.length > 0) {
+      employeeAttendanceCache.clear();
+      local.forEach(a => { if (a && a.id) employeeAttendanceCache.set(a.id, a); });
+      employeeAttendanceLoaded = true;
+      triggerEmployeeReconcileIfStale();
+      return Array.from(employeeAttendanceCache.values()).map(a => ({ ...a }));
+    }
   }
-  if (isFirestoreReadQuotaExceeded) {
-    employeeAttendanceLoaded = true;
-    writeBackupJson("employee_attendance_backup.json", []);
-    return [];
+  if (isQuotaBlocked()) {
+    return Array.from(employeeAttendanceCache.values()).map(a => ({ ...a }));
   }
   try {
     const snap = await getDocs(collection(db, "employee_attendance"));
     const list: EmployeeAttendance[] = [];
-    employeeAttendanceCache.clear();
+    const nextMap = new Map<string, EmployeeAttendance>();
     snap.forEach((d) => {
       if (d.id.startsWith("test_perm")) {
         deleteDoc(doc(db, "employee_attendance", d.id)).catch(() => {});
@@ -790,18 +863,26 @@ async function getEmployeeAttendance(): Promise<EmployeeAttendance[]> {
       const data = d.data() as any;
       if (data && !data.test && (data.employeeId || data.date || data.arrivalTime)) {
         if (!data.id) data.id = d.id;
-        list.push(data as EmployeeAttendance);
-        employeeAttendanceCache.set(data.id, data as EmployeeAttendance);
+        if (!pendingAttendanceDelete.has(data.id)) {
+          nextMap.set(data.id, data as EmployeeAttendance);
+        }
       }
+    });
+    pendingAttendanceSync.forEach((id) => {
+      const localItem = employeeAttendanceCache.get(id);
+      if (localItem) nextMap.set(id, localItem);
+    });
+    employeeAttendanceCache.clear();
+    nextMap.forEach((val, key) => {
+      employeeAttendanceCache.set(key, val);
+      list.push(val);
     });
     writeBackupJson("employee_attendance_backup.json", list);
     employeeAttendanceLoaded = true;
-    return list;
+    return list.map(a => ({ ...a }));
   } catch (err) {
     checkFirestoreError(err);
-    console.warn("Could not load attendance from Firestore, preserving cached state:", err);
-    employeeAttendanceLoaded = true;
-    writeBackupJson("employee_attendance_backup.json", Array.from(employeeAttendanceCache.values()));
+    console.warn("Could not load attendance from Firestore, preserving cached state (will retry later):", err);
     return Array.from(employeeAttendanceCache.values()).map(a => ({ ...a }));
   }
 }
@@ -809,162 +890,237 @@ async function getEmployeeAttendance(): Promise<EmployeeAttendance[]> {
 async function saveEmployeeAttendance(att: EmployeeAttendance): Promise<void> {
   employeeAttendanceCache.set(att.id, att);
   employeeAttendanceLoaded = true;
+  pendingAttendanceDelete.delete(att.id);
   writeBackupJson("employee_attendance_backup.json", Array.from(employeeAttendanceCache.values()));
   try {
     await setDoc(doc(db, "employee_attendance", att.id), cleanObject(att));
+    pendingAttendanceSync.delete(att.id);
   } catch (err) {
+    pendingAttendanceSync.add(att.id);
     checkFirestoreError(err);
-    console.warn("Could not persist attendance to Firestore (preserved in local cache):", err);
+    console.warn("Could not persist attendance to Firestore (queued for retry & preserved in local cache):", err);
   }
 }
 
 async function deleteEmployeeAttendance(id: string): Promise<void> {
   employeeAttendanceCache.delete(id);
+  pendingAttendanceSync.delete(id);
   writeBackupJson("employee_attendance_backup.json", Array.from(employeeAttendanceCache.values()));
   try {
     await deleteDoc(doc(db, "employee_attendance", id));
+    pendingAttendanceDelete.delete(id);
   } catch (err) {
+    pendingAttendanceDelete.add(id);
     checkFirestoreError(err);
-    console.warn("Could not delete attendance from Firestore (removed in local cache):", err);
+    console.warn("Could not delete attendance from Firestore (queued for retry & removed in local cache):", err);
   }
 }
 
-// Background bidirectional reconciler to prevent data loss on git updates/deploys
-let isInitialReconciliationDone = false;
+// Background bidirectional reconciler with automatic retry after failures/cooldown
 let isReconciling = false;
-async function reconcileAllEmployeeDataAndSettings(): Promise<void> {
-  if (isInitialReconciliationDone || isReconciling || isFirestoreReadQuotaExceeded || !db) return;
-  isReconciling = true;
-  try {
-    // 1. Reconcile Settings
-    try {
-      const snap = await getDoc(doc(db, "settings", "app_settings"));
-      if (snap.exists()) {
-        const cloudData = snap.data() as Settings;
-        cachedSettings = {
-          ...DEFAULT_SETTINGS,
-          ...cloudData,
-          ...(cachedSettings || {}),
-        };
-        writeBackupJson("settings_backup.json", cachedSettings);
-      } else if (cachedSettings) {
-        await setDoc(doc(db, "settings", "app_settings"), cleanObject(cachedSettings)).catch(() => {});
-      }
-    } catch (e) {
-      checkFirestoreError(e);
-    }
+let lastReconcileAttemptAt = 0;
+let lastReconcileSucceeded = false;
+let settingsInitialReconciled = false;
+const RECONCILE_SUCCESS_COOLDOWN_MS = 5 * 60 * 1000;
+const RECONCILE_RETRY_COOLDOWN_MS = 30 * 1000;
 
-    // 2. Reconcile Employee Deduction Rules
+function hasPendingEmployeeWrites(): boolean {
+  return (
+    pendingEmployeeSync.size > 0 ||
+    pendingEmployeeDelete.size > 0 ||
+    pendingAdvanceSync.size > 0 ||
+    pendingAdvanceDelete.size > 0 ||
+    pendingViolationSync.size > 0 ||
+    pendingViolationDelete.size > 0 ||
+    pendingAttendanceSync.size > 0 ||
+    pendingAttendanceDelete.size > 0
+  );
+}
+
+function triggerEmployeeReconcileIfStale(): void {
+  if (isReconciling || isQuotaBlocked() || !db) return;
+  const elapsed = Date.now() - lastReconcileAttemptAt;
+  const cooldown = hasPendingEmployeeWrites() || !lastReconcileSucceeded
+    ? RECONCILE_RETRY_COOLDOWN_MS
+    : RECONCILE_SUCCESS_COOLDOWN_MS;
+  if (elapsed >= cooldown) {
+    setTimeout(() => { reconcileAllEmployeeDataAndSettings().catch(() => {}); }, 10);
+  }
+}
+
+async function reconcileCollectionBidirectional<T extends { id: string }>(
+  collectionName: string,
+  backupFilename: string,
+  cache: Map<string, T>,
+  pendingSync: Set<string>,
+  pendingDelete: Set<string>,
+  isValidDoc: (data: any) => boolean,
+  markLoaded: () => void
+): Promise<boolean> {
+  // 1. Flush pending deletes first
+  for (const id of Array.from(pendingDelete)) {
     try {
-      const snap = await getDoc(doc(db, "settings", "employee_deduction_rules"));
-      if (snap.exists()) {
-        const cloudData = snap.data() as EmployeeDeductionConfig;
-        cachedDeductionConfig = {
-          ...DEFAULT_DEDUCTION_CONFIG,
-          ...cloudData,
-          ...(cachedDeductionConfig || {}),
-        };
-        writeBackupJson("employee_deduction_rules_backup.json", cachedDeductionConfig);
-      } else if (cachedDeductionConfig) {
-        await setDoc(doc(db, "settings", "employee_deduction_rules"), cleanObject(cachedDeductionConfig)).catch(() => {});
-      }
+      await deleteDoc(doc(db, collectionName, id));
+      pendingDelete.delete(id);
     } catch (e) {
       checkFirestoreError(e);
+      if (isQuotaBlocked()) return false;
+    }
+  }
+  // 2. Flush pending writes (items that failed to save earlier)
+  for (const id of Array.from(pendingSync)) {
+    const item = cache.get(id);
+    if (!item) {
+      pendingSync.delete(id);
+      continue;
+    }
+    try {
+      await setDoc(doc(db, collectionName, id), cleanObject(item));
+      pendingSync.delete(id);
+    } catch (e) {
+      checkFirestoreError(e);
+      if (isQuotaBlocked()) return false;
+    }
+  }
+  // 3. Pull authoritative state from Firestore and merge safely
+  const keysBeforePull = new Set(cache.keys());
+  try {
+    const snap = await getDocs(collection(db, collectionName));
+    let changed = false;
+    const cloudIds = new Set<string>();
+    snap.forEach((d) => {
+      if (d.id.startsWith("test_perm")) return;
+      const data = d.data() as any;
+      if (data && !data.test && isValidDoc(data)) {
+        const id = data.id || d.id;
+        data.id = id;
+        cloudIds.add(id);
+        if (pendingDelete.has(id) || pendingSync.has(id)) return;
+        const existing = cache.get(id);
+        if (!existing || !isDeepEqual(existing, data)) {
+          cache.set(id, data as T);
+          changed = true;
+        }
+      }
+    });
+    // Remove records that existed before the pull and are no longer in Firestore (unless queued locally)
+    keysBeforePull.forEach((id) => {
+      if (!cloudIds.has(id) && !pendingSync.has(id)) {
+        cache.delete(id);
+        changed = true;
+      }
+    });
+    if (changed || !hasBackupJson(backupFilename)) {
+      writeBackupJson(backupFilename, Array.from(cache.values()));
+    }
+    markLoaded();
+    return true;
+  } catch (e) {
+    checkFirestoreError(e);
+    return false;
+  }
+}
+
+async function reconcileAllEmployeeDataAndSettings(): Promise<void> {
+  if (isReconciling || isQuotaBlocked() || !db) return;
+  isReconciling = true;
+  lastReconcileAttemptAt = Date.now();
+  let allSucceeded = true;
+  try {
+    // 1. Reconcile Settings (once, preserving original behavior)
+    if (!settingsInitialReconciled) {
+      let settingsOk = true;
+      try {
+        const snap = await getDoc(doc(db, "settings", "app_settings"));
+        if (snap.exists()) {
+          const cloudData = snap.data() as Settings;
+          cachedSettings = {
+            ...DEFAULT_SETTINGS,
+            ...cloudData,
+            ...(cachedSettings || {}),
+          };
+          writeBackupJson("settings_backup.json", cachedSettings);
+        } else if (cachedSettings) {
+          await setDoc(doc(db, "settings", "app_settings"), cleanObject(cachedSettings)).catch(() => {});
+        }
+      } catch (e) {
+        checkFirestoreError(e);
+        settingsOk = false;
+      }
+
+      // 2. Reconcile Employee Deduction Rules (once, preserving original behavior)
+      try {
+        const snap = await getDoc(doc(db, "settings", "employee_deduction_rules"));
+        if (snap.exists()) {
+          const cloudData = snap.data() as EmployeeDeductionConfig;
+          cachedDeductionConfig = {
+            ...DEFAULT_DEDUCTION_CONFIG,
+            ...cloudData,
+            ...(cachedDeductionConfig || {}),
+          };
+          writeBackupJson("employee_deduction_rules_backup.json", cachedDeductionConfig);
+        } else if (cachedDeductionConfig) {
+          await setDoc(doc(db, "settings", "employee_deduction_rules"), cleanObject(cachedDeductionConfig)).catch(() => {});
+        }
+      } catch (e) {
+        checkFirestoreError(e);
+        settingsOk = false;
+      }
+      if (settingsOk) settingsInitialReconciled = true;
+      else allSucceeded = false;
     }
 
     // 3. Reconcile Employees
-    try {
-      const snap = await getDocs(collection(db, "employees"));
-      let changed = false;
-      snap.forEach((d) => {
-        if (d.id.startsWith("test_perm")) return;
-        const data = d.data() as any;
-        if (data && !data.test && (data.name || data.id)) {
-          const id = data.id || d.id;
-          data.id = id;
-          if (!employeesCache.has(id)) {
-            employeesCache.set(id, data as Employee);
-            changed = true;
-          }
-        }
-      });
-      if (changed) {
-        writeBackupJson("employees_backup.json", Array.from(employeesCache.values()));
-      }
-    } catch (e) {
-      checkFirestoreError(e);
-    }
+    const empOk = await reconcileCollectionBidirectional<Employee>(
+      "employees",
+      "employees_backup.json",
+      employeesCache,
+      pendingEmployeeSync,
+      pendingEmployeeDelete,
+      (data) => Boolean(data.name || data.salary !== undefined || data.id),
+      () => { employeesLoaded = true; }
+    );
+    if (!empOk) allSucceeded = false;
 
     // 4. Reconcile Advances
-    try {
-      const snap = await getDocs(collection(db, "employee_advances"));
-      let changed = false;
-      snap.forEach((d) => {
-        if (d.id.startsWith("test_perm")) return;
-        const data = d.data() as any;
-        if (data && !data.test && (data.employeeId || data.amount !== undefined)) {
-          const id = data.id || d.id;
-          data.id = id;
-          if (!employeeAdvancesCache.has(id)) {
-            employeeAdvancesCache.set(id, data as EmployeeAdvance);
-            changed = true;
-          }
-        }
-      });
-      if (changed) {
-        writeBackupJson("employee_advances_backup.json", Array.from(employeeAdvancesCache.values()));
-      }
-    } catch (e) {
-      checkFirestoreError(e);
-    }
+    const advOk = await reconcileCollectionBidirectional<EmployeeAdvance>(
+      "employee_advances",
+      "employee_advances_backup.json",
+      employeeAdvancesCache,
+      pendingAdvanceSync,
+      pendingAdvanceDelete,
+      (data) => Boolean(data.employeeId || data.amount !== undefined),
+      () => { employeeAdvancesLoaded = true; }
+    );
+    if (!advOk) allSucceeded = false;
 
     // 5. Reconcile Violations
-    try {
-      const snap = await getDocs(collection(db, "employee_violations"));
-      let changed = false;
-      snap.forEach((d) => {
-        if (d.id.startsWith("test_perm")) return;
-        const data = d.data() as any;
-        if (data && !data.test && (data.employeeId || data.employeeName || data.description)) {
-          const id = data.id || d.id;
-          data.id = id;
-          if (!employeeViolationsCache.has(id)) {
-            employeeViolationsCache.set(id, data as EmployeeViolation);
-            changed = true;
-          }
-        }
-      });
-      if (changed) {
-        writeBackupJson("employee_violations_backup.json", Array.from(employeeViolationsCache.values()));
-      }
-    } catch (e) {
-      checkFirestoreError(e);
-    }
+    const violOk = await reconcileCollectionBidirectional<EmployeeViolation>(
+      "employee_violations",
+      "employee_violations_backup.json",
+      employeeViolationsCache,
+      pendingViolationSync,
+      pendingViolationDelete,
+      (data) => Boolean(data.employeeId || data.employeeName || data.description),
+      () => { employeeViolationsLoaded = true; }
+    );
+    if (!violOk) allSucceeded = false;
 
     // 6. Reconcile Attendance
-    try {
-      const snap = await getDocs(collection(db, "employee_attendance"));
-      let changed = false;
-      snap.forEach((d) => {
-        if (d.id.startsWith("test_perm")) return;
-        const data = d.data() as any;
-        if (data && !data.test && (data.employeeId || data.date || data.arrivalTime)) {
-          const id = data.id || d.id;
-          data.id = id;
-          if (!employeeAttendanceCache.has(id)) {
-            employeeAttendanceCache.set(id, data as EmployeeAttendance);
-            changed = true;
-          }
-        }
-      });
-      if (changed) {
-        writeBackupJson("employee_attendance_backup.json", Array.from(employeeAttendanceCache.values()));
-      }
-    } catch (e) {
-      checkFirestoreError(e);
-    }
-    isInitialReconciliationDone = true;
+    const attOk = await reconcileCollectionBidirectional<EmployeeAttendance>(
+      "employee_attendance",
+      "employee_attendance_backup.json",
+      employeeAttendanceCache,
+      pendingAttendanceSync,
+      pendingAttendanceDelete,
+      (data) => Boolean(data.employeeId || data.date || data.arrivalTime),
+      () => { employeeAttendanceLoaded = true; }
+    );
+    if (!attOk) allSucceeded = false;
+
+    lastReconcileSucceeded = allSucceeded;
   } catch (err) {
+    lastReconcileSucceeded = false;
     console.warn("Background reconciliation error:", err);
   } finally {
     isReconciling = false;
@@ -5311,12 +5467,83 @@ async function startServer() {
     }
   });
 
+  // Advance allowance billing cycle renewing on the 6th of each Gregorian month
+  const getAdvanceCycleBounds = (dateStr: string) => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr || "");
+    const now = new Date();
+    const year = match ? Number(match[1]) : now.getFullYear();
+    const month = match ? Number(match[2]) : now.getMonth() + 1;
+    const day = match ? Number(match[3]) : now.getDate();
+    const pad = (n: number) => String(n).padStart(2, "0");
+
+    let startYear = year;
+    let startMonth = month;
+    if (day < 6) {
+      startMonth -= 1;
+      if (startMonth < 1) {
+        startMonth = 12;
+        startYear -= 1;
+      }
+    }
+
+    let nextYear = startYear;
+    let nextMonth = startMonth + 1;
+    if (nextMonth > 12) {
+      nextMonth = 1;
+      nextYear += 1;
+    }
+
+    return {
+      cycleStart: `${startYear}-${pad(startMonth)}-06`,
+      cycleEnd: `${nextYear}-${pad(nextMonth)}-05`,
+      nextRenewalDate: `${nextYear}-${pad(nextMonth)}-06`
+    };
+  };
+
   app.post("/api/employee-advances", async (req, res) => {
     try {
       const adv = req.body as EmployeeAdvance;
       if (!adv || !adv.employeeId || !adv.date || !adv.amount || adv.amount <= 0) {
         return res.status(400).json({ error: "بيانات السلفة غير مكتملة أو المبلغ غير صحيح" });
       }
+      const requestedAmount = Number(adv.amount);
+      if (isNaN(requestedAmount) || requestedAmount <= 0) {
+        return res.status(400).json({ error: "مبلغ السلفة غير صحيح" });
+      }
+      adv.amount = requestedAmount;
+
+      const [employees, advances, settings] = await Promise.all([
+        getEmployees(),
+        getEmployeeAdvances(),
+        getSettings()
+      ]);
+      const emp = employees.find(e => e.id === adv.employeeId);
+      if (emp) {
+        const bounds = getAdvanceCycleBounds(adv.date);
+        const usedInCycle = advances
+          .filter(a => a && a.employeeId === emp.id && a.date >= bounds.cycleStart && a.date <= bounds.cycleEnd)
+          .reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
+
+        const globalLimitPercent = settings?.سقف_نسبة_السلفة_القصوى ?? 50;
+        const empLimitPercent = emp.advanceLimitPercent ?? 25;
+        const globalMaxAmount = (Number(emp.salary || 0) * globalLimitPercent) / 100;
+        const empMaxAmount = (Number(emp.salary || 0) * empLimitPercent) / 100;
+        const totalAfterRequest = usedInCycle + requestedAmount;
+
+        if (totalAfterRequest > globalMaxAmount + 0.001) {
+          const remaining = Math.max(0, globalMaxAmount - usedInCycle);
+          return res.status(400).json({
+            error: `تم رفض الطلب: إجمالي السلفيات خلال الدورة الحالية (${bounds.cycleStart} إلى ${bounds.cycleEnd}) سيتجاوز السقف العام ${globalLimitPercent}% (${globalMaxAmount.toFixed(2)} ر.س). المسحوب: ${usedInCycle.toFixed(2)} ر.س، المتبقي: ${remaining.toFixed(2)} ر.س، ويتجدد الحد بتاريخ ${bounds.nextRenewalDate}.`
+          });
+        }
+        if (totalAfterRequest > empMaxAmount + 0.001) {
+          const remaining = Math.max(0, empMaxAmount - usedInCycle);
+          return res.status(400).json({
+            error: `تجاوز سقف الموظف للدورة الحالية (${bounds.cycleStart} إلى ${bounds.cycleEnd}): الحد الأقصى ${empLimitPercent}% (${empMaxAmount.toFixed(2)} ر.س)، المسحوب: ${usedInCycle.toFixed(2)} ر.س، المتبقي: ${remaining.toFixed(2)} ر.س، ويتجدد الحد بتاريخ ${bounds.nextRenewalDate}.`
+          });
+        }
+      }
+
       if (!adv.id) {
         adv.id = `adv-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
       }
